@@ -7,76 +7,237 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Weekly: catch new Spec Kit and Squad releases ("minimum = latest" policy).
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with requires.speckit_version in extension.yml (tests/unit/test_manifest.py checks it).
+  SPECKIT_MIN_REF: v1.4.7
+  # The Python Spec Kit requires (requires-python in github/spec-kit's pyproject.toml).
+  PYTHON_VERSION: "3.11"
+  SQUAD_CLI_SPEC: "@bradygaster/squad-cli@^2"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
-  validate-manifest:
-    name: Validate Manifest
-    runs-on: ubuntu-latest
+  # ---------------------------------------------------------------------------
+  # Unit: the engine, launchers and manifest with a fake Squad CLI (no network).
+  # ---------------------------------------------------------------------------
+  unit:
+    name: Unit / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, windows]
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v6
+      # Windows keeps the default core.autocrlf=true: fixtures get CRLF line endings, as for Windows users.
+      - uses: actions/checkout@v7
 
-      - name: Install yq
-        run: |
-          sudo wget -qO /usr/local/bin/yq \
-            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
-          sudo chmod +x /usr/local/bin/yq
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Check required extension fields
+      - name: Engine runs without third-party packages
+        run: python -I scripts/python/squad_bridge.py --help >/dev/null
+
+      - name: Install test dependencies
+        run: python -m pip install --quiet -r requirements-dev.txt
+
+      - name: pytest tests/unit
+        run: python -m pytest tests/unit -q
+
+      - name: Bash launcher end to end
+        if: runner.os == 'Linux'
+        env:
+          SQUAD_CLI: ${{ github.workspace }}/tests/unit/fake_squad.py
         run: |
-          errors=0
-          check() {
-            local field=$1 value=$2
-            if [ -z "$value" ] || [ "$value" = "null" ]; then
-              echo "❌ Missing required field: $field"
-              errors=$((errors + 1))
-            else
-              echo "✅ $field: $value"
-            fi
+          /bin/bash --version | head -n1
+          launcher=$PWD/scripts/bash/squad-bridge.sh
+          proj=$RUNNER_TEMP/fixture-project
+          cp -R tests/fixtures/project "$proj"
+          cd "$proj"
+          # Full flow through the launcher: route needs a team, so apply-team (fake Squad CLI) runs first.
+          plan=$RUNNER_TEMP/plan.json
+          step() {
+            /bin/bash "$launcher" "$@" --json | python -c 'import json, sys; assert json.load(sys.stdin)["ok"]'
+            echo "$1 ok"
           }
-          check "extension.id"          "$(yq '.extension.id'          extension.yml)"
-          check "extension.name"        "$(yq '.extension.name'        extension.yml)"
-          check "extension.version"     "$(yq '.extension.version'     extension.yml)"
-          check "extension.author"      "$(yq '.extension.author'      extension.yml)"
-          check "extension.repository"  "$(yq '.extension.repository'  extension.yml)"
-          check "extension.license"     "$(yq '.extension.license'     extension.yml)"
-          check "schema_version"        "$(yq '.schema_version'        extension.yml)"
-          exit $errors
+          step context
+          step infer-team --out "$plan"
+          step apply-team --plan "$plan" --yes
+          step route
+          step status
 
-      - name: Check command files exist on disk
+      - name: PowerShell launcher under pwsh and Windows PowerShell 5.1 (paths with spaces, UTF-8)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SQUAD_CLI: ${{ github.workspace }}\tests\unit\fake_squad.py
         run: |
-          errors=0
-          while IFS= read -r file; do
-            if [ -f "$file" ]; then
-              echo "✅ $file"
-            else
-              echo "❌ Missing command file: $file"
-              errors=$((errors + 1))
-            fi
-          done < <(yq '.provides.commands[].file' extension.yml)
-          exit $errors
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $ps1 = (Resolve-Path scripts/powershell/squad-bridge.ps1).Path
+          $proj = Join-Path $env:RUNNER_TEMP 'fixture project'
+          Copy-Item -Recurse tests/fixtures/project $proj
+          $marker = "caf$([char]0xE9) $([char]0x2713)"
+          Add-Content -Encoding utf8 -Path (Join-Path $proj 'specs/001-photo-albums/plan.md') -Value "`n## Technical Context`n**Storage**: PostgreSQL $marker"
+          Push-Location $proj
+          # Full flow through the launcher: route needs a team, so apply-team (fake Squad CLI) runs first.
+          $plan = Join-Path $env:RUNNER_TEMP 'plan.json'
+          $steps = @(
+            @('context'), @('infer-team', '--out', $plan), @('apply-team', '--plan', $plan, '--yes'),
+            @('route'), @('status')
+          )
+          foreach ($shell in 'pwsh', 'powershell') {
+            foreach ($cmdArgs in $steps) {
+              $cmd = $cmdArgs[0]
+              $out = (& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ps1 @cmdArgs --json) -join "`n"
+              if ($LASTEXITCODE -ne 0) { throw "$shell ${cmd}: exit $LASTEXITCODE`n$out" }
+              $data = $out | ConvertFrom-Json
+              if (-not $data.ok) { throw "$shell ${cmd}: ok=false`n$out" }
+              if ($cmd -eq 'infer-team' -and -not $out.Contains($marker)) { throw "$shell ${cmd}: non-ASCII evidence was mangled`n$out" }
+              "$shell $cmd ok"
+            }
+          }
+          Pop-Location
 
-      - name: Check config template files exist on disk
+      - name: PowerShell launcher falls back to `py -3` without python on PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SQUAD_CLI: ${{ github.workspace }}\tests\unit\fake_squad.py
         run: |
-          errors=0
-          while IFS= read -r template; do
-            if [ -f "$template" ]; then
-              echo "✅ $template"
-            else
-              echo "❌ Missing template file: $template"
-              errors=$((errors + 1))
-            fi
-          done < <(yq '.provides.config[].template' extension.yml)
-          exit $errors
+          $ps1 = (Resolve-Path scripts/powershell/squad-bridge.ps1).Path
+          $env:PATH = ($env:PATH -split ';' | Where-Object {
+            $_ -and -not (Test-Path (Join-Path $_ 'python.exe')) -and -not (Test-Path (Join-Path $_ 'python3.exe'))
+          }) -join ';'
+          if (Get-Command python, python3 -CommandType Application -ErrorAction SilentlyContinue) { throw 'python is still on PATH' }
+          py -3 --version
+          if ($LASTEXITCODE -ne 0) { throw 'py -3 is not available' }
+          Push-Location tests/fixtures/project
+          $out = (pwsh -NoProfile -NonInteractive -File $ps1 context --json) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or -not ($out | ConvertFrom-Json).ok) { throw "context via py -3 failed`n$out" }
+          'context via py -3 ok'
+          Pop-Location
 
-      - name: Check command file frontmatter
+  # ---------------------------------------------------------------------------
+  # Integration: the engine against the real Squad CLI.
+  # ---------------------------------------------------------------------------
+  integration:
+    name: Integration / ubuntu / Squad 2
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-squad
+        with:
+          squad-spec: ${{ env.SQUAD_CLI_SPEC }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: pytest tests/integration
+        run: uv run --no-project --with-requirements requirements-dev.txt python -m pytest tests/integration -q
+
+  # ---------------------------------------------------------------------------
+  # E2E: tests/e2e/run.sh installs the extension into a real Spec Kit project
+  # and drives it with the real Squad CLI (including squad init --sdk).
+  # ---------------------------------------------------------------------------
+  e2e:
+    name: E2E / ${{ matrix.os }} / Spec Kit ${{ matrix.speckit }} / ${{ matrix.script }}
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu, speckit: min, script: sh}
+          - {os: ubuntu, speckit: min, script: ps}
+          - {os: ubuntu, speckit: latest, script: sh}
+          - {os: ubuntu, speckit: latest, script: ps}
+          # Windows: run.sh under Git Bash, the engine through PowerShell.
+          - {os: windows, speckit: min, script: ps}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resolve Spec Kit ref
+        id: speckit
+        env:
+          WANT: ${{ matrix.speckit }}
         run: |
-          errors=0
-          while IFS= read -r file; do
-            if ! head -5 "$file" | grep -q "^description:"; then
-              echo "❌ Missing frontmatter description in: $file"
-              errors=$((errors + 1))
+          ref=$SPECKIT_MIN_REF
+          if [ "$WANT" = latest ]; then
+            ref=$(git ls-remote --tags --refs https://github.com/github/spec-kit.git 'v*' |
+              awk -F/ '{print $3}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+            [ -n "$ref" ] || { echo "::error::could not resolve the latest Spec Kit tag"; exit 1; }
+            if [ "$ref" = "$SPECKIT_MIN_REF" ]; then
+              echo "::notice::Latest Spec Kit is the minimum ($ref); the min job already covers it."
+              echo "skip=true" >>"$GITHUB_OUTPUT"
             else
-              echo "✅ frontmatter ok: $file"
+              echo "::warning::Spec Kit $ref is out; policy is minimum = latest. Bump requires.speckit_version in extension.yml and SPECKIT_MIN_REF in test.yml."
             fi
-          done < <(yq '.provides.commands[].file' extension.yml)
-          exit $errors
+          fi
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+          echo "Spec Kit: $ref"
+
+      - uses: actions/checkout@v7
+        if: steps.speckit.outputs.skip != 'true'
+
+      - uses: actions/setup-python@v7.1.0
+        if: steps.speckit.outputs.skip != 'true'
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: ./.github/actions/setup-squad
+        if: steps.speckit.outputs.skip != 'true'
+        with:
+          squad-spec: ${{ env.SQUAD_CLI_SPEC }}
+
+      - name: tests/e2e/run.sh
+        if: steps.speckit.outputs.skip != 'true'
+        env:
+          SPECKIT_REF: ${{ steps.speckit.outputs.ref }}
+          SCRIPT_TYPE: ${{ matrix.script }}
+          E2E_TMPDIR: ${{ runner.temp }}
+        run: |
+          bash --version | head -n1
+          bash tests/e2e/run.sh --keep --sdk
+
+      - name: Upload work directory
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-${{ matrix.os }}-${{ matrix.speckit }}-${{ matrix.script }}
+          path: ${{ runner.temp }}/speckit-squad-e2e.*
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Single required status check for branch protection: stable across matrix
+  # and job renames.
+  # ---------------------------------------------------------------------------
+  ci-result:
+    name: CI result
+    if: always()
+    needs: [unit, integration, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: All required jobs passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS" >/dev/null

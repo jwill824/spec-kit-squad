@@ -8,24 +8,110 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   yaml:
-    name: Lint YAML
+    name: YAML
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
-      - uses: ibiqlik/action-yamllint@v3
+      - uses: actions/checkout@v7
+      # Third-party actions are pinned to commit SHAs (tags are mutable).
+      - uses: ibiqlik/action-yamllint@2576378a8e339169678f9939646ee3ee325e845c # v3.1.1
         with:
-          config_file: .yamllint.yml
+          # Extends .yamllint.yml; skips files owned by the Squad CLI (`squad upgrade` overwrites them).
+          config_data: >-
+            {extends: .yamllint.yml,
+            ignore: [.squad/, .github/workflows/squad-*.yml, .copilot/, node_modules/, tests/e2e/.work/]}
           file_or_dir: .
 
   markdown:
-    name: Lint Markdown
+    name: Markdown
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
-      - uses: DavidAnson/markdownlint-cli2-action@v23
+      - uses: actions/checkout@v7
+      - uses: DavidAnson/markdownlint-cli2-action@ded1f9488f68a970bc66ea5619e13e9b52e601cd # v23.2.0
+        # PULL_REQUEST_TEMPLATE.md is factory-managed and regenerated outside this repo.
         with:
           globs: |
             **/*.md
             !docs/CHANGELOG.md
+            !.squad/**
+            !.github/agents/**
+            !.github/skills/**
+            !.copilot/**
+            !**/node_modules/**
+            !tests/e2e/.work/**
+            !.github/PULL_REQUEST_TEMPLATE.md
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck scripts/bash and tests/e2e
+        run: |
+          shellcheck --version
+          mapfile -t files < <(find scripts/bash tests/e2e -type f -name '*.sh' -not -path '*/.work/*' | sort)
+          printf 'checking %s\n' "${files[@]}"
+          shellcheck -x "${files[@]}"
+
+  psscriptanalyzer:
+    name: PSScriptAnalyzer
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Invoke-ScriptAnalyzer scripts/powershell
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $issues = Invoke-ScriptAnalyzer -Path scripts/powershell -Recurse -Severity Warning,Error
+          $issues | Format-Table -AutoSize | Out-String -Width 200
+          if ($issues) { exit 1 }
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      # sha256 of actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz (release checksums.txt).
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install actionlint (verified release tarball)
+        run: |
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLo "$RUNNER_TEMP/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
+      - name: actionlint (workflows and the shell in their run steps)
+        run: |
+          "$RUNNER_TEMP/actionlint" -version
+          "$RUNNER_TEMP/actionlint" -color
+
+  # Single required status check for branch protection (see docs/CONTRIBUTING.md).
+  lint-result:
+    name: Lint result
+    if: always()
+    needs: [yaml, markdown, shellcheck, psscriptanalyzer, actionlint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: All lint jobs passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS" >/dev/null
