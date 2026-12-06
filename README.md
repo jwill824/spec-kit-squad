@@ -4,6 +4,10 @@ A [Spec Kit](https://github.com/github/spec-kit) extension that bridges
 [Squad](https://bradygaster.github.io/squad/) — bootstrapping and
 synchronizing an AI agent team directly from your spec.
 
+**Deprecated.** Active maintenance has ended. The source and
+[release v1.3.0](https://github.com/jwill824/spec-kit-squad/releases/tag/v1.3.0)
+remain available for existing users.
+
 **Speckit generates the *what*** (spec → plan → tasks).  
 **Squad manages the *who*** (agents with specialized capabilities).  
 **This extension connects them.**
